@@ -1,1806 +1,233 @@
-
-import os
-import re
-import json
+# -*- coding: utf-8 -*-
+import os, json, html
 from datetime import date
 import pandas as pd
 import numpy as np
 
-
-# =========================================================
-# 1. PROJECT SETTINGS
-# =========================================================
-
-# All project files are expected to be in the same folder as this script.
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
 INPUT_FILE = os.path.join(BASE_DIR, "Report.xlsx")
-OUTPUT_EXCEL = os.path.join(BASE_DIR, "Emulsion_Analysis_Report.xlsx")
 EMAIL_CONFIG = os.path.join(BASE_DIR, "email_config.json")
 
-
 def gregorian_to_jalali(gy, gm, gd):
-    """Convert Gregorian date to Jalali date without extra packages."""
-    g_days_in_month = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    j_days_in_month = [31, 31, 31, 31, 31, 31, 30, 30, 30, 30, 30, 29]
+    gdm=[31,28,31,30,31,30,31,31,30,31,30,31]
+    gy2=gy+1 if gm>2 else gy
+    days=355666+365*gy+(gy2+3)//4-(gy2+99)//100+(gy2+399)//400+gd
+    for i in range(gm-1): days+=gdm[i]
+    jy=-1595+33*(days//12053); days%=12053
+    jy+=4*(days//1461); days%=1461
+    if days>365: jy+=(days-1)//365; days=(days-1)%365
+    if days<186: jm=1+days//31; jd=1+days%31
+    else: jm=7+(days-186)//30; jd=1+(days-186)%30
+    return jy,jm,jd
 
-    gy2 = gy + 1 if gm > 2 else gy
-    days = (
-        355666
-        + 365 * gy
-        + (gy2 + 3) // 4
-        - (gy2 + 99) // 100
-        + (gy2 + 399) // 400
-        + gd
-    )
-    for i in range(gm - 1):
-        days += g_days_in_month[i]
-    jy = -1595 + 33 * (days // 12053)
-    days %= 12053
-    jy += 4 * (days // 1461)
-    days %= 1461
+t=date.today(); jy,jm,jd=gregorian_to_jalali(t.year,t.month,t.day)
+TODAY="{:04d}/{:02d}/{:02d}".format(jy,jm,jd)
+REPORT_FILENAME="Chemical AI Agent Report - "+TODAY.replace("/","-")+".html"
+OUTPUT_HTML=os.path.join(BASE_DIR,REPORT_FILENAME)
 
-    if days > 365:
-        jy += (days - 1) // 365
-        days = (days - 1) % 365
-
-    if days < 186:
-        jm = 1 + days // 31
-        jd = 1 + days % 31
-    else:
-        jm = 7 + (days - 186) // 30
-        jd = 1 + (days - 186) % 30
-
-    return jy, jm, jd
-
-
-_today = date.today()
-_jy, _jm, _jd = gregorian_to_jalali(_today.year, _today.month, _today.day)
-TODAY_JALALI = "{:04d}/{:02d}/{:02d}".format(_jy, _jm, _jd)
-REPORT_TITLE = "Chemical AI Agent Report - " + TODAY_JALALI
-
-# Use hyphens in the filename because slashes are not valid in Windows filenames.
-OUTPUT_HTML = os.path.join(
-    BASE_DIR,
-    "Chemical AI Agent Report - " + TODAY_JALALI.replace("/", "-") + ".html"
-)
-
-# Automatically analyze every sheet in the workbook
-SHEETS = pd.ExcelFile(INPUT_FILE).sheet_names
-
-print("Sheets found:", SHEETS)
-
-
-# =========================================================
-# 2. HELPER FUNCTIONS
-# =========================================================
-
-def normalize_name(value):
-    return str(value).strip().lower().replace("_", " ")
-
-
-def clean_number(value):
-
-    if pd.isna(value):
-        return np.nan
-
-    if isinstance(value, (int, float, np.number)):
-        return float(value)
-
-    value = str(value).strip()
-
-    if not value:
-        return np.nan
-
-    value = value.replace("،", ".").replace(",", ".")
-
-    try:
-        return float(value)
-    except (ValueError, TypeError):
-        return np.nan
-
-
-def find_column(columns, possible_names):
-
-    for col in columns:
-
-        if normalize_name(col) in [
-            normalize_name(x) for x in possible_names
-        ]:
-            return col
-
+def norm(x): return str(x).strip().lower().replace("_"," ")
+def number(v):
+    if pd.isna(v): return np.nan
+    if isinstance(v,(int,float,np.number)): return float(v)
+    s=str(v).strip().replace("،",".")
+    if "," in s and "." not in s: s=s.replace(",",".")
+    try: return float(s)
+    except: return np.nan
+def find_col(cols,names):
+    wanted=[norm(x) for x in names]
+    for c in cols:
+        if norm(c) in wanted: return c
     return None
+def safe(o):
+    if isinstance(o,dict): return {str(k):safe(v) for k,v in o.items()}
+    if isinstance(o,list): return [safe(v) for v in o]
+    if isinstance(o,(np.integer,)): return int(o)
+    if isinstance(o,(np.floating,float)): return float(o) if np.isfinite(o) else None
+    if isinstance(o,np.bool_): return bool(o)
+    return o
 
+if not os.path.exists(INPUT_FILE):
+    raise IOError("Report.xlsx was not found beside main.py")
 
-def json_safe(obj):
-
-    if isinstance(obj, dict):
-        return {
-            str(k): json_safe(v)
-            for k, v in obj.items()
-        }
-
-    if isinstance(obj, list):
-        return [json_safe(v) for v in obj]
-
-    if isinstance(obj, (np.integer,)):
-        return int(obj)
-
-    if isinstance(obj, (np.floating, float)):
-
-        if not np.isfinite(obj):
-            return None
-
-        return float(obj)
-
-    if isinstance(obj, (np.bool_,)):
-        return bool(obj)
-
-    return obj
-
-
-# =========================================================
-# 3. READ SPECIFICATION LIMITS
-# =========================================================
-
-def read_limits(raw):
-
-    parameter_col = find_column(
-        raw.columns,
-        ["Parameter"]
-    )
-
-    lower_col = find_column(
-        raw.columns,
-        ["Lower Limit"]
-    )
-
-    upper_col = find_column(
-        raw.columns,
-        ["Upper Limit"]
-    )
-
-    limits = {}
-
-    if parameter_col is None:
-
-        print("WARNING: Parameter column not found.")
-
-        return limits
-
-    if lower_col is None and upper_col is None:
-
-        print("WARNING: Limit columns not found.")
-
-        return limits
-
-    for _, row in raw.iterrows():
-
-        parameter = row[parameter_col]
-
-        if pd.isna(parameter):
-            continue
-
-        parameter = str(parameter).strip()
-
-        if not parameter or parameter.lower() == "nan":
-            continue
-
-        lower = (
-            clean_number(row[lower_col])
-            if lower_col is not None
-            else np.nan
-        )
-
-        upper = (
-            clean_number(row[upper_col])
-            if upper_col is not None
-            else np.nan
-        )
-
-        limits[normalize_name(parameter)] = {
-            "parameter": parameter,
-            "lower": lower,
-            "upper": upper
-        }
-
-    return limits
-
-
-# =========================================================
-# 4. LOAD DATA FROM EACH SHEET
-# =========================================================
-
-def load_sheet(sheet_name):
-
-    raw = pd.read_excel(
-        INPUT_FILE,
-        sheet_name=sheet_name,
-        header=0
-    )
-
-    # Read specification limits from their actual columns
-    limits = read_limits(raw)
-
-    parameter_col = find_column(
-        raw.columns,
-        ["Parameter"]
-    )
-
-    lower_col = find_column(
-        raw.columns,
-        ["Lower Limit"]
-    )
-
-    upper_col = find_column(
-        raw.columns,
-        ["Upper Limit"]
-    )
-
-    # Remove specification table columns from measurement data
-    limit_columns = [
-        c for c in [parameter_col, lower_col, upper_col]
-        if c is not None
-    ]
-
-    data = raw.drop(
-        columns=limit_columns,
-        errors="ignore"
-    ).copy()
-
-    # Remove empty columns
-    data = data.dropna(axis=1, how="all")
-
-    # Remove unnamed columns
-    data = data.loc[
-        :,
-        [
-            not str(c).strip().lower().startswith("unnamed")
-            for c in data.columns
-        ]
-    ]
-
-    data.columns = [
-        str(c).strip() for c in data.columns
-    ]
-
-    # Remove rows without date, if Date exists
+dashboard={}
+SHEETS=pd.ExcelFile(INPUT_FILE).sheet_names
+for sheet in SHEETS:
+    raw=pd.read_excel(INPUT_FILE,sheet_name=sheet,header=0)
+    pc=find_col(raw.columns,["Parameter"]); lc=find_col(raw.columns,["Lower Limit"]); uc=find_col(raw.columns,["Upper Limit"])
+    limits={}
+    if pc is not None:
+        for _,r in raw.iterrows():
+            p=r[pc]
+            if pd.isna(p) or not str(p).strip(): continue
+            lo=number(r[lc]) if lc is not None else np.nan
+            hi=number(r[uc]) if uc is not None else np.nan
+            limits[norm(p)]={"lower":float(lo) if pd.notna(lo) else None,"upper":float(hi) if pd.notna(hi) else None}
+    data=raw.drop(columns=[c for c in [pc,lc,uc] if c is not None],errors="ignore")
+    data=data.dropna(axis=1,how="all")
+    data=data.loc[:,[not str(c).strip().lower().startswith("unnamed") for c in data.columns]]
+    data.columns=[str(c).strip() for c in data.columns]
+    data=data.loc[:,~data.columns.duplicated()].copy()
     if "Date" in data.columns:
-
-        data = data.dropna(subset=["Date"])
-
-        # Keep Jalali dates as strings
-        data["Date"] = (
-            data["Date"].astype(str).str.strip()
-        )
-
-        # Jalali YYYY/MM/DD strings sort chronologically
-        data = data.sort_values(
-            "Date",
-            kind="stable"
-        )
-
-    # Convert measurement columns to numeric
-    for col in data.columns:
-
-        if col not in ["Date", "Sample", "Remarks"]:
-
-            data[col] = data[col].apply(clean_number)
-
-    return data, limits
-
-
-# =========================================================
-# 5. ANALYSIS AND LATEST RESULTS
-# =========================================================
-
-all_data = {}
-all_limits = {}
-
-all_summary = []
-all_outliers = []
-all_limit_records = []
-
-chart_data = {}
-latest_results = {}
-
-for sheet in SHEETS:
-
-    print("\nAnalyzing:", sheet)
-
-    data, limits = load_sheet(sheet)
-
-    all_data[sheet] = data
-    all_limits[sheet] = limits
-
-    chart_data[sheet] = {}
-
-    # -----------------------------------------------------
-    # Latest results: show ONLY parameters tested on the latest working day
-    # -----------------------------------------------------
-
-    latest_values = []
-
-    if len(data) > 0 and "Date" in data.columns:
-
-        # Data is already sorted by Date in load_sheet().
-        # Identify the latest working day for this production line.
-        latest_working_day = str(data["Date"].iloc[-1]).strip()
-
-        # Keep rows from that date only. Do not pull older or later
-        # results separately for parameters that were not tested that day.
-        latest_day_data = data[
-            data["Date"].astype(str).str.strip() == latest_working_day
-        ]
-
-    else:
-
-        latest_working_day = "-"
-        latest_day_data = data.tail(1)
-
-    for col in data.columns:
-
-        if col in ["Date", "Sample", "Remarks"]:
-            continue
-
-        # A parameter is displayed only if it has a result on the latest day.
-        valid = latest_day_data[latest_day_data[col].notna()]
-
-        if valid.empty:
-            continue
-
-        # If there are multiple samples for the same parameter on that day,
-        # display the last recorded result from that day.
-        latest_row = valid.iloc[-1]
-
-        latest_values.append({
-            "parameter": col,
-            "value": float(latest_row[col]),
-            "date": str(latest_row.get("Date", latest_working_day)),
-            "sample": str(latest_row.get("Sample", "-"))
-        })
-
-    latest_results[sheet] = {
-        "date": latest_working_day,
-        "values": latest_values
-    }
-
-    # -----------------------------------------------------
-    # Statistical analysis and specification checking
-    # -----------------------------------------------------
-
-    for col in data.columns:
-
-        if col in ["Date", "Sample", "Remarks"]:
-            continue
-
-        values = data[col].dropna()
-
-        if len(values) == 0:
-            continue
-
-        limit = limits.get(
-            normalize_name(col),
-            {
-                "lower": np.nan,
-                "upper": np.nan
-            }
-        )
-
-        lower = limit["lower"]
-        upper = limit["upper"]
-
-        # Only Excel specification limits are used
-        low_mask = pd.Series(
-            False,
-            index=values.index
-        )
-
-        high_mask = pd.Series(
-            False,
-            index=values.index
-        )
-
-        if pd.notna(lower):
-            low_mask = values < lower
-
-        if pd.notna(upper):
-            high_mask = values > upper
-
-        out_mask = low_mask | high_mask
-
-        bad_indices = values.index[out_mask]
-
-        # Statistical summary
-        all_summary.append({
-
-            "Line": sheet,
-
-            "Parameter": col,
-
-            "Sample Count": len(values),
-
-            "Mean": values.mean(),
-
-            "Median": values.median(),
-
-            "Standard Deviation": values.std(),
-
-            "Minimum": values.min(),
-
-            "Maximum": values.max(),
-
-            "Lower Limit": lower,
-
-            "Upper Limit": upper,
-
-            "Out of Specification": len(bad_indices),
-
-            "Out of Specification Percent":
-                100 * len(bad_indices) / len(values)
-
-        })
-
-        # Out of specification records
-        for idx in bad_indices:
-
-            row = data.loc[idx]
-
-            all_outliers.append({
-
-                "Line": sheet,
-
-                "Parameter": col,
-
-                "Date": row.get("Date", ""),
-
-                "Sample": row.get("Sample", ""),
-
-                "Measured Value": row[col],
-
-                "Lower Limit": lower,
-
-                "Upper Limit": upper
-
-            })
-
-        # Chart data
-        x_values = []
-
-        for idx in values.index:
-
-            if "Date" in data.columns:
-
-                x_values.append(
-                    str(data.loc[idx, "Date"])
-                )
-
-            else:
-
-                x_values.append(str(idx))
-
-        y_values = [
-            float(v) for v in values.tolist()
-        ]
-
-        out_x = []
-        out_y = []
-
-        for i, idx in enumerate(values.index):
-
-            if idx in bad_indices:
-
-                out_x.append(x_values[i])
-                out_y.append(y_values[i])
-
-        chart_data[sheet][col] = {
-
-            "x": x_values,
-
-            "y": y_values,
-
-            "out_x": out_x,
-
-            "out_y": out_y,
-
-            "lower": (
-                float(lower)
-                if pd.notna(lower)
-                else None
-            ),
-
-            "upper": (
-                float(upper)
-                if pd.notna(upper)
-                else None
-            )
-
-        }
-
-    # Save the actual specification limits
-    for parameter, values in limits.items():
-
-        all_limit_records.append({
-
-            "Line": sheet,
-
-            "Parameter": values["parameter"],
-
-            "Lower Limit": values["lower"],
-
-            "Upper Limit": values["upper"]
-
-        })
-
-
-# =========================================================
-# 6. CREATE EXCEL REPORT
-# =========================================================
-
-summary_df = pd.DataFrame(all_summary)
-
-outlier_df = pd.DataFrame(all_outliers)
-
-limits_df = pd.DataFrame(all_limit_records)
-
-with pd.ExcelWriter(
-    OUTPUT_EXCEL,
-    engine="openpyxl"
-) as writer:
-
-    summary_df.to_excel(
-        writer,
-        sheet_name="Summary",
-        index=False
-    )
-
-    outlier_df.to_excel(
-        writer,
-        sheet_name="Out of Specification",
-        index=False
-    )
-
-    limits_df.to_excel(
-        writer,
-        sheet_name="Specification Limits",
-        index=False
-    )
-
-    for sheet, data in all_data.items():
-
-        safe_sheet_name = (
-            sheet[:25] + "_Data"
-        )[:31]
-
-        data.to_excel(
-            writer,
-            sheet_name=safe_sheet_name,
-            index=False
-        )
-
-    for ws in writer.book.worksheets:
-
-        ws.freeze_panes = "A2"
-
-        ws.auto_filter.ref = ws.dimensions
-
-        for column_cells in ws.columns:
-
-            max_length = max(
-                len(str(cell.value or ""))
-                for cell in column_cells
-            )
-
-            ws.column_dimensions[
-                column_cells[0].column_letter
-            ].width = min(max_length + 2, 30)
-
-
-# =========================================================
-# 7. PREPARE DASHBOARD DATA
-# =========================================================
-
-dashboard_summary = {}
-
-for sheet in SHEETS:
-
-    sheet_summary = summary_df[
-        summary_df["Line"] == sheet
-    ]
-
-    measurement_columns = [
-        c for c in all_data[sheet].columns
-        if c not in ["Date", "Sample", "Remarks"]
-    ]
-
-    total_measurements = sum(
-        all_data[sheet][c].count()
-        for c in measurement_columns
-    )
-
-    dashboard_summary[sheet] = {
-
-        "samples": int(total_measurements),
-
-        "parameters": len(sheet_summary),
-
-        "outliers": int(
-            sheet_summary["Out of Specification"].sum()
-        ),
-
-        "charts": chart_data[sheet],
-
-        "latest": latest_results[sheet]
-
-    }
-
-
-dashboard_json = json.dumps(
-    json_safe(dashboard_summary),
-    ensure_ascii=False
-)
-
-
-# =========================================================
-# 8. HTML DASHBOARD
-# =========================================================
-
-html = r"""
-<!DOCTYPE html>
-<html lang="en">
-
-<head>
-
-<meta charset="UTF-8">
-
-<meta name="viewport"
-content="width=device-width, initial-scale=1.0">
-
-<title>CHEMICAL AI Dashboard</title>
-
-<script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
-
+        data=data.dropna(subset=["Date"]).copy()
+        data["Date"]=data["Date"].astype(str).str.strip()
+        data=data[data["Date"].str.match(r"^\d{4}/\d{2}/\d{2}$",na=False)]
+        data=data.sort_values("Date",kind="stable")
+    meta=["Date","Sample","Shift","Remarks","Description","Describtion"]
+    params=[c for c in data.columns if c not in meta]
+    for c in params: data[c]=data[c].apply(number)
+    latest=str(data["Date"].iloc[-1]) if len(data) and "Date" in data.columns else "-"
+    day=data[data["Date"]==latest] if latest!="-" else data.tail(1)
+    latest_rows=[]
+    charts={}; volumes=[]; within=outside=unlimited=0; total=0
+    for c in params:
+        vals=data[c].dropna()
+        total+=int(len(vals))
+        if vals.empty: continue
+        lim=limits.get(norm(c),{})
+        lo=lim.get("lower"); hi=lim.get("upper")
+        bad=(vals<lo if lo is not None else pd.Series(False,index=vals.index)) | (vals>hi if hi is not None else pd.Series(False,index=vals.index))
+        if lo is None and hi is None: unlimited+=len(vals)
+        else: outside+=int(bad.sum()); within+=int(len(vals)-bad.sum())
+        xs=[str(data.loc[i,"Date"]) if "Date" in data.columns else str(i) for i in vals.index]
+        bx=[xs[i] for i,idx in enumerate(vals.index) if bool(bad.loc[idx])]
+        by=[float(vals.loc[idx]) for idx in vals.index if bool(bad.loc[idx])]
+        charts[str(c)]={"x":xs,"y":[float(x) for x in vals.tolist()],"out_x":bx,"out_y":by,
+          "lower":lo,"upper":hi,"count":int(len(vals)),"mean":float(vals.mean()),
+          "min":float(vals.min()),"max":float(vals.max()),
+          "std":float(vals.std()) if len(vals)>1 else None}
+        volumes.append({"parameter":str(c),"count":int(len(vals))})
+        v=day[day[c].notna()]
+        if not v.empty:
+            r=v.iloc[-1]
+            latest_rows.append({"parameter":str(c),"value":float(r[c]),"date":str(r.get("Date",latest)),
+                                "sample":str(r.get("Sample",r.get("Shift","-")))})
+    volumes.sort(key=lambda x:x["count"],reverse=True)
+    dashboard[sheet]={"samples":total,"latest_date":latest,"latest":latest_rows,"charts":charts,
+       "volumes":volumes,"compliance":{"within":within,"outside":outside,"unlimited":unlimited}}
+    print("Analyzed",sheet,"- numeric results:",total)
+
+data_json=json.dumps(safe(dashboard),ensure_ascii=False,separators=(",",":")).replace("</","<\\/")
+
+# Professional responsive dashboard. Existing latest-result and parameter trend views are retained.
+PAGE = r'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>__TITLE__</title><script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <style>
-
-* {
-    box-sizing: border-box;
-}
-
-body {
-    margin: 0;
-    font-family: Arial, sans-serif;
-    background: #f1f4f8;
-    color: #243247;
-}
-
-.sidebar {
-    position: fixed;
-    left: 0;
-    top: 0;
-    width: 260px;
-    height: 100vh;
-    overflow-y: auto;
-    background: #17283f;
-    color: white;
-    padding: 22px 15px;
-}
-
-.logo {
-    font-size: 21px;
-    font-weight: bold;
-    margin-bottom: 30px;
-}
-
-.menu-button {
-    width: 100%;
-    padding: 12px;
-    margin-bottom: 8px;
-    border: none;
-    border-radius: 7px;
-    text-align: left;
-    background: #263d5a;
-    color: white;
-    cursor: pointer;
-    font-size: 14px;
-}
-
-.menu-button:hover,
-.menu-button.active {
-    background: #2775b8;
-}
-
-.submenu {
-    display: none;
-    padding-left: 12px;
-    margin-bottom: 12px;
-}
-
-.parameter-button {
-    width: 100%;
-    display: block;
-    text-align: left;
-    padding: 9px;
-    border: none;
-    margin: 3px 0;
-    border-radius: 5px;
-    background: transparent;
-    color: #d7e3f0;
-    cursor: pointer;
-}
-
-.parameter-button:hover,
-.parameter-button.active {
-    background: #385674;
-    color: white;
-}
-
-.main {
-    margin-left: 260px;
-    padding: 28px;
-}
-
-.header {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 25px;
-}
-
-.header h1 {
-    margin: 0;
-    font-size: 25px;
-}
-
-.subtitle {
-    color: #718096;
-    margin-top: 7px;
-}
-
-.cards {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 16px;
-    margin-bottom: 25px;
-}
-
-.card {
-    background: white;
-    padding: 20px;
-    border-radius: 10px;
-    box-shadow: 0 2px 8px #0000000c;
-}
-
-.card-title {
-    color: #718096;
-    font-size: 13px;
-}
-
-.card-value {
-    font-size: 27px;
-    font-weight: bold;
-    margin-top: 10px;
-    color: #183c63;
-}
-
-.panel {
-    background: white;
-    padding: 22px;
-    border-radius: 10px;
-    margin-bottom: 20px;
-    box-shadow: 0 2px 8px #0000000c;
-}
-
-table {
-    width: 100%;
-    border-collapse: collapse;
-}
-
-th, td {
-    padding: 12px;
-    border-bottom: 1px solid #e8edf2;
-    text-align: left;
-}
-
-th {
-    background: #edf3f8;
-}
-
-.chart-container {
-    background: white;
-    padding: 18px;
-    border-radius: 10px;
-}
-
-#chart {
-    width: 100%;
-    height: 570px;
-}
-
-.stat-grid {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 12px;
-    margin-bottom: 18px;
-}
-
-.stat {
-    background: #edf3f8;
-    padding: 15px;
-    border-radius: 8px;
-}
-
-.stat small {
-    color: #65758b;
-}
-
-.stat strong {
-    display: block;
-    margin-top: 8px;
-    font-size: 20px;
-}
-
-.hidden {
-    display: none;
-}
-
-.latest-table {
-    overflow-x: auto;
-}
-
-.latest-table table {
-    min-width: 500px;
-}
-
-.latest-table td,
-.latest-table th {
-    padding: 10px;
-}
-
-@media(max-width: 850px) {
-
-    .sidebar {
-        width: 210px;
-    }
-
-    .main {
-        margin-left: 210px;
-        padding: 15px;
-    }
-
-    .cards,
-    .stat-grid {
-        grid-template-columns: repeat(2, 1fr);
-    }
-}
-
-@media(max-width: 600px) {
-
-    .sidebar {
-        width: 170px;
-    }
-
-    .main {
-        margin-left: 170px;
-        padding: 10px;
-    }
-
-    .cards,
-    .stat-grid {
-        grid-template-columns: 1fr;
-    }
-}
-
-</style>
-
-</head>
-
-<body>
-
-<div class="sidebar">
-
-    <div class="logo">HAFTALMAS</div>
-
-    <button class="menu-button active"
-    onclick="showOverview(this)">
-    Dashboard Overview
-    </button>
-
-    <hr>
-
-    <div style="margin:15px 5px;color:#a9bdd2">
-    PRODUCTION LINES
-    </div>
-
-    <div id="line-menus"></div>
-
-</div>
-
-
-<div class="main">
-
-    <div class="header">
-        <div>
-            <h1 id="page-title">CHEMICAL AI Dashboard</h1>
-            <div class="subtitle" id="page-subtitle">
-                 Laboratory - Overview
-            </div>
-        </div>
-    </div>
-
-
-    <!-- MAIN OVERVIEW -->
-
-    <div id="overview">
-
-        <div class="cards">
-
-            <div class="card">
-                <div class="card-title">Total Lines</div>
-                <div class="card-value" id="total-lines">0</div>
-            </div>
-
-            <div class="card">
-                <div class="card-title">Total Measurements</div>
-                <div class="card-value" id="total-samples">0</div>
-            </div>
-
-            <div class="card">
-                <div class="card-title">Total Parameters</div>
-                <div class="card-value" id="total-parameters">0</div>
-            </div>
-
-            <div class="card">
-                <div class="card-title">Out of Specification</div>
-                <div class="card-value" id="total-outliers">0</div>
-            </div>
-
-        </div>
-
-        <div class="panel">
-
-            <h2>Production Lines Summary</h2>
-
-            <div style="overflow-x:auto">
-
-                <table>
-
-                    <thead>
-                        <tr>
-                            <th>Production Line</th>
-                            <th>Measurements</th>
-                            <th>Parameters</th>
-                            <th>Out of Specification</th>
-                        </tr>
-                    </thead>
-
-                    <tbody id="summary-table"></tbody>
-
-                </table>
-
-            </div>
-
-        </div>
-
-        <div class="panel">
-            <h2>Dashboard Guide</h2>
-            <p>
-            Select a production line from the sidebar.
-            The latest reported results will be displayed first.
-            Select any parameter to open its interactive chart.
-            </p>
-            <p>
-            Use the chart toolbar to zoom, pan, inspect values
-            and download charts.
-            </p>
-        </div>
-
-    </div>
-
-
-    <!-- LINE OVERVIEW -->
-
-    <div id="line-view" class="hidden">
-
-        <div class="panel">
-
-            <h2>Latest Working Day Results</h2>
-
-            <div id="line-latest-date"
-            style="color:#65758b;margin-bottom:12px">
-            </div>
-
-            <div class="latest-table">
-
-                <table>
-
-                    <thead>
-                        <tr>
-                            <th>Parameter</th>
-                            <th>Latest Result</th>
-                            <th>Result Date</th>
-                            <th>Sample</th>
-                        </tr>
-                    </thead>
-
-                    <tbody id="line-latest-table"></tbody>
-
-                </table>
-
-            </div>
-
-        </div>
-
-        <div class="panel">
-
-            <h2>Parameter Selection</h2>
-
-            <p>
-            Select a parameter from the sidebar to view its chart.
-            </p>
-
-        </div>
-
-    </div>
-
-
-    <!-- PARAMETER VIEW -->
-
-    <div id="parameter-view" class="hidden">
-
-        <div class="panel">
-
-            <h2>Latest Working Day Results</h2>
-
-            <div id="latest-date"
-            style="color:#65758b;margin-bottom:12px">
-            </div>
-
-            <div class="latest-table">
-
-                <table>
-
-                    <thead>
-                        <tr>
-                            <th>Parameter</th>
-                            <th>Latest Result</th>
-                            <th>Result Date</th>
-                            <th>Sample</th>
-                        </tr>
-                    </thead>
-
-                    <tbody id="latest-table"></tbody>
-
-                </table>
-
-            </div>
-
-        </div>
-
-
-        <div class="stat-grid">
-
-            <div class="stat">
-                <small>Sample Count</small>
-                <strong id="sample-count">-</strong>
-            </div>
-
-            <div class="stat">
-                <small>Average</small>
-                <strong id="average">-</strong>
-            </div>
-
-            <div class="stat">
-                <small>Minimum</small>
-                <strong id="minimum">-</strong>
-            </div>
-
-            <div class="stat">
-                <small>Maximum</small>
-                <strong id="maximum">-</strong>
-            </div>
-
-        </div>
-
-        <div class="chart-container">
-
-            <h2 id="chart-title"></h2>
-
-            <div id="limit-description"
-            style="color:#65758b;margin-bottom:10px">
-            </div>
-
-            <div id="chart"></div>
-
-        </div>
-
-    </div>
-
-</div>
-
-
+:root{--navy:#101d33;--blue:#3478e5;--cyan:#25b7c8;--ink:#1b2b43;--muted:#7d8ba0;--line:#e7edf5;--bg:#f4f7fb;--green:#18a77e;--red:#e45c69;--shadow:0 12px 32px #1c365012}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font-family:Inter,"Segoe UI",Arial,sans-serif}
+.sidebar{position:fixed;inset:0 auto 0 0;width:265px;background:linear-gradient(180deg,#101d33,#173252);color:white;padding:24px 16px;overflow:auto;z-index:5;display:flex;flex-direction:column}
+.brand{padding:8px 10px 25px;border-bottom:1px solid #ffffff19;font-size:16px;font-weight:800;letter-spacing:1.5px}.brand small{display:block;color:#8da5c4;font-size:9px;letter-spacing:2px;margin-top:6px}
+.navlabel{font-size:10px;letter-spacing:1.8px;color:#8196b2;padding:25px 10px 9px;font-weight:700}
+.navbtn{width:100%;border:0;background:transparent;color:#c5d2e3;padding:12px;border-radius:10px;text-align:left;cursor:pointer;font-size:12px;font-weight:600;display:flex;gap:10px;align-items:center}
+.navbtn:hover{background:#ffffff12}.navbtn.active{background:linear-gradient(100deg,#397ded,#2865d2);color:white}
+.chev{margin-left:auto;color:#9eb0c8;transition:.2s}.navbtn.expanded .chev{transform:rotate(90deg)}
+.submenu{display:none;margin:3px 0 8px 13px;padding-left:12px;border-left:1px solid #3c5575}.submenu.open{display:block}
+.parambtn{width:100%;border:0;background:transparent;color:#9fb1ca;text-align:left;padding:8px;border-radius:7px;cursor:pointer;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.parambtn:hover,.parambtn.active{background:#ffffff18;color:white}
+.sidefoot{margin-top:auto;padding:18px 9px 5px;border-top:1px solid #ffffff18;color:#8298b6;font-size:10px}
+.main{margin-left:265px;padding:30px 34px 50px;max-width:1800px}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:25px;gap:15px}
+.kicker{font-size:10px;color:var(--blue);font-weight:800;letter-spacing:2px;margin-bottom:8px}h1{font-size:26px;margin:0;font-weight:800;letter-spacing:-.7px}.subtitle{font-size:12px;color:var(--muted);margin-top:8px}
+.datechip{background:white;border:1px solid var(--line);border-radius:11px;padding:10px 13px;color:#687991;font-size:10px;white-space:nowrap}
+.hero{padding:28px 30px;border-radius:20px;background:linear-gradient(115deg,#18375f,#24578e 60%,#25839a);color:white;margin-bottom:25px;box-shadow:0 15px 32px #1c497026;position:relative;overflow:hidden}
+.hero:after{content:"";position:absolute;width:270px;height:270px;border:1px solid #ffffff24;border-radius:50%;right:5%;top:-175px;box-shadow:0 0 0 32px #ffffff09,0 0 0 70px #ffffff06}
+.hero small{color:#a9d8e9;letter-spacing:2px;font-weight:700}.hero h2{font-size:23px;margin:11px 0 8px}.hero p{font-size:12px;color:#d0dfed;margin:0;line-height:1.7;max-width:620px}
+.section{display:flex;justify-content:space-between;align-items:end;margin:25px 0 14px}.section h2{font-size:15px;margin:0}.section p{font-size:10px;color:var(--muted);margin:5px 0 0}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+.card{border:1px solid var(--line);background:white;border-radius:16px;padding:19px;cursor:pointer;text-align:left;color:var(--ink);box-shadow:0 4px 15px #1c365008;transition:.2s;position:relative;overflow:hidden}
+.card:before{content:"";position:absolute;inset:0 0 auto;height:3px;background:linear-gradient(90deg,var(--blue),var(--cyan))}
+.card:hover{transform:translateY(-4px);box-shadow:var(--shadow);border-color:#cbdaf0}
+.cardtop{display:flex;justify-content:space-between;align-items:center;margin-bottom:19px}.symbol{width:36px;height:36px;border-radius:11px;background:#edf4ff;color:#3478e5;display:grid;place-items:center;font-size:12px;font-weight:800}
+.arrow{color:#9eacc0;font-size:19px}.linename{font-size:16px;font-weight:800}.caption{font-size:9px;color:#96a3b5;margin-top:6px;letter-spacing:.7px}
+.cardbottom{display:flex;justify-content:space-between;align-items:end;border-top:1px solid #edf1f6;margin-top:17px;padding-top:14px}
+.smalllabel{font-size:9px;color:#96a3b5;text-transform:uppercase;letter-spacing:.8px;margin-bottom:6px}.lastdate{font-size:11px;font-weight:700;color:#4c5d75}
+.count{text-align:right}.count strong{display:block;font-size:20px;color:#286dd7}.count span{font-size:9px;color:#9aa8b9;letter-spacing:.8px}
+.view{display:none}.view.active{display:block}.intro{background:linear-gradient(110deg,#fff,#f0f6ff);border:1px solid #e2eaf5;border-radius:17px;padding:22px 25px;display:flex;justify-content:space-between;align-items:center;gap:15px;margin-bottom:17px}
+.intro h2{font-size:21px;margin:0 0 7px}.intro p{font-size:11px;color:var(--muted);margin:0}.chip{font-size:10px;color:#62738b;background:white;border:1px solid var(--line);border-radius:9px;padding:10px 12px;white-space:nowrap}
+.panel{background:white;border:1px solid var(--line);border-radius:17px;padding:20px;margin-bottom:17px;box-shadow:0 4px 16px #1c365008;min-width:0}
+.panelhead{display:flex;justify-content:space-between;align-items:center;margin-bottom:15px;gap:10px}.panel h3{font-size:13px;margin:0}.note{font-size:10px;color:var(--muted);margin-top:5px}
+.tablewrap{overflow:auto;max-height:430px}table{width:100%;border-collapse:collapse;min-width:500px}th{position:sticky;top:0;background:#f5f8fc;color:#77869b;font-size:9px;text-transform:uppercase;letter-spacing:.7px}
+th,td{text-align:left;padding:12px;border-bottom:1px solid #edf1f6}td{font-size:11px;color:#42536b}td.value{font-weight:800;color:#286dd7}tbody tr:hover{background:#fafcff}
+.charts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.chart{height:310px;width:100%}.wide{grid-column:1/-1}.wide .chart{height:500px}
+.stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:11px;margin-bottom:17px}.stat{background:white;border:1px solid var(--line);border-radius:13px;padding:14px}.stat label{font-size:9px;color:#8b99aa;text-transform:uppercase;letter-spacing:.7px;font-weight:700}.stat strong{display:block;font-size:18px;margin-top:9px;color:#28466f;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.back{border:0;border-radius:9px;padding:9px 12px;background:#edf4ff;color:#3478df;font-size:11px;font-weight:700;cursor:pointer}.empty{text-align:center;padding:30px;color:#8c9aad;font-size:11px}
+.mobile{display:none}.footer{text-align:center;color:#a1adbb;font-size:9px;padding:18px}
+@media(max-width:1200px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}.stats{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:850px){.sidebar{width:250px;transform:translateX(-100%);transition:.2s}.sidebar.open{transform:translateX(0)}.main{margin:0;padding:20px}.mobile{display:inline-block;border:1px solid var(--line);background:white;border-radius:9px;padding:8px}.charts{grid-template-columns:1fr}.wide{grid-column:auto}}
+@media(max-width:560px){.main{padding:14px}.grid{grid-template-columns:1fr}.datechip{display:none}.intro{align-items:flex-start;flex-direction:column}.stats{grid-template-columns:repeat(2,1fr)}.panel{padding:15px}.hero{padding:22px}h1{font-size:22px}}
+</style></head><body>
+<aside class="sidebar" id="sidebar"><div class="brand">CHEMICAL LAB<small>INTELLIGENCE DASHBOARD</small></div>
+<div class="navlabel">WORKSPACE</div><button class="navbtn active" id="overview-nav" onclick="overview()">⌂ &nbsp; Overview</button>
+<div class="navlabel">PRODUCTION LINES</div><div id="menus"></div><div class="sidefoot">LABORATORY ANALYTICS<br>Generated __TODAY__</div></aside>
+<main class="main"><header class="top"><div style="display:flex;gap:12px;align-items:flex-start"><button class="mobile" onclick="document.getElementById('sidebar').classList.toggle('open')">☰</button><div><div class="kicker">CHEMICAL INTELLIGENCE / LABORATORY</div><h1 id="title">Laboratory Overview</h1><div class="subtitle" id="subtitle">A unified view of production-line laboratory activity</div></div></div><div class="datechip">● &nbsp; REPORT DATE &nbsp; __TODAY__</div></header>
+<section class="view active" id="overview"><div class="hero"><small>LABORATORY PERFORMANCE AT A GLANCE</small><h2>Production Lines</h2><p>Select a production line to explore its latest laboratory results, analytical distribution and parameter trends.</p></div><div class="section"><div><h2>Production line directory</h2><p>Latest available laboratory date and total recorded measurements</p></div></div><div class="grid" id="cards"></div></section>
+<section class="view" id="line"><div class="intro"><div><div class="kicker">PRODUCTION LINE / ANALYTICS</div><h2 id="line-title"></h2><p>Latest laboratory results and analytical overview</p></div><div class="chip" id="line-date"></div></div>
+<div class="panel"><div class="panelhead"><div><h3>Latest working-day results</h3><div class="note">Most recent available result for each parameter on the latest reported day</div></div></div><div class="tablewrap"><table><thead><tr><th>Parameter</th><th>Latest result</th><th>Result date</th><th>Sample / Shift</th></tr></thead><tbody id="latest"></tbody></table></div><div id="empty-latest" class="empty" style="display:none">No latest results available.</div></div>
+<div class="section"><div><h2>Line analytics</h2><p>Specification status and measurement distribution</p></div></div>
+<div class="charts"><div class="panel"><div class="panelhead"><div><h3>Specification status</h3><div class="note">Results with defined specification limits</div></div></div><div id="pie" class="chart"></div></div><div class="panel"><div class="panelhead"><div><h3>Results by parameter</h3><div class="note">Recorded numeric results per parameter</div></div></div><div id="volume" class="chart"></div></div></div>
+<div class="section"><div><h2>Parameter analysis</h2><p>Select a parameter from the sidebar to inspect its complete trend and statistics</p></div></div><div class="panel"><div class="empty">Choose a parameter from the expanded production-line menu.</div></div></section>
+<section class="view" id="parameter"><div class="intro"><div><div class="kicker">PARAMETER / TREND ANALYSIS</div><h2 id="param-title"></h2><p>Historical laboratory results and specification boundaries</p></div><button class="back" onclick="backLine()">← Back to line</button></div>
+<div class="stats"><div class="stat"><label>Sample count</label><strong id="n"></strong></div><div class="stat"><label>Average</label><strong id="avg"></strong></div><div class="stat"><label>Minimum</label><strong id="min"></strong></div><div class="stat"><label>Maximum</label><strong id="max"></strong></div><div class="stat"><label>Std. deviation</label><strong id="std"></strong></div></div>
+<div class="panel wide"><div class="panelhead"><div><h3 id="trend-title">Historical trend</h3><div class="note" id="limits"></div></div></div><div id="trend" class="chart" style="height:500px"></div></div></section>
+<div class="footer">CHEMICAL LABORATORY INTELLIGENCE · __TODAY__</div></main>
 <script>
-
-const dashboard = __DASHBOARD_DATA__;
-
-const lineNames = Object.keys(dashboard);
-
-
-// =====================================================
-// HELPER
-// =====================================================
-
-function formatNumber(value) {
-
-    if (
-        value === null ||
-        value === undefined ||
-        !Number.isFinite(value)
-    ) {
-        return "-";
-    }
-
-    return Number(value).toFixed(3);
-}
-
-
-function makeCell(row, value) {
-
-    const cell = document.createElement("td");
-
-    cell.textContent = value;
-
-    row.appendChild(cell);
-
-    return cell;
-}
-
-
-// =====================================================
-// SIDEBAR
-// =====================================================
-
-const lineMenus = document.getElementById("line-menus");
-
-lineNames.forEach(line => {
-
-    const button = document.createElement("button");
-
-    button.className = "menu-button";
-    button.textContent = line;
-
-    button.onclick = function() {
-        toggleLine(line, button);
-    };
-
-    lineMenus.appendChild(button);
-
-    const menu = document.createElement("div");
-
-    menu.id = "menu-" + line;
-    menu.className = "submenu";
-
-    lineMenus.appendChild(menu);
-
-    const parameters = Object.keys(
-        dashboard[line].charts
-    );
-
-    parameters.forEach(parameter => {
-
-        const parameterButton =
-            document.createElement("button");
-
-        parameterButton.className = "parameter-button";
-
-        parameterButton.textContent = parameter;
-
-        parameterButton.onclick = function() {
-
-            document.querySelectorAll(".parameter-button")
-                .forEach(b => b.classList.remove("active"));
-
-            parameterButton.classList.add("active");
-
-            showParameter(line, parameter);
-        };
-
-        menu.appendChild(parameterButton);
-
-    });
-
-});
-
-
-// =====================================================
-// OVERVIEW
-// =====================================================
-
-let totalSamples = 0;
-let totalParameters = 0;
-let totalOutliers = 0;
-
-const summaryTable =
-    document.getElementById("summary-table");
-
-lineNames.forEach(line => {
-
-    const item = dashboard[line];
-
-    totalSamples += item.samples;
-    totalParameters += item.parameters;
-    totalOutliers += item.outliers;
-
-    const row = document.createElement("tr");
-
-    makeCell(row, line);
-    makeCell(row, item.samples);
-    makeCell(row, item.parameters);
-    makeCell(row, item.outliers);
-
-    summaryTable.appendChild(row);
-
-});
-
-
-document.getElementById("total-lines").textContent =
-    lineNames.length;
-
-document.getElementById("total-samples").textContent =
-    totalSamples;
-
-document.getElementById("total-parameters").textContent =
-    totalParameters;
-
-document.getElementById("total-outliers").textContent =
-    totalOutliers;
-
-
-// =====================================================
-// VIEW MANAGEMENT
-// =====================================================
-
-function hideAllViews() {
-
-    document.getElementById("overview")
-        .classList.add("hidden");
-
-    document.getElementById("line-view")
-        .classList.add("hidden");
-
-    document.getElementById("parameter-view")
-        .classList.add("hidden");
-
-}
-
-
-function showOverview(button) {
-
-    hideAllViews();
-
-    document.getElementById("overview")
-        .classList.remove("hidden");
-
-    document.getElementById("page-title").textContent =
-        "CHEMICAL AI Dashboard";
-
-    document.getElementById("page-subtitle").textContent =
-        "Laboratory - Overview";
-
-    document.querySelectorAll(".menu-button")
-        .forEach(b => b.classList.remove("active"));
-
-    document.querySelectorAll(".parameter-button")
-        .forEach(b => b.classList.remove("active"));
-
-    if (button) {
-        button.classList.add("active");
-    }
-
-}
-
-
-function toggleLine(line, button) {
-
-    hideAllViews();
-
-    document.getElementById("line-view")
-        .classList.remove("hidden");
-
-    document.querySelectorAll(".submenu")
-        .forEach(m => m.style.display = "none");
-
-    document.querySelectorAll(".menu-button")
-        .forEach(b => b.classList.remove("active"));
-
-    button.classList.add("active");
-
-    const menu = document.getElementById("menu-" + line);
-
-    menu.style.display = "block";
-
-    document.getElementById("page-title").textContent =
-        line;
-
-    document.getElementById("page-subtitle").textContent =
-        "Latest Laboratory Results";
-
-    renderLatestResults(line, "line");
-
-}
-
-
-// =====================================================
-// LATEST RESULTS TABLE
-// =====================================================
-
-function renderLatestResults(line, mode) {
-
-    const latest = dashboard[line].latest;
-
-    let dateElement;
-    let tableElement;
-
-    if (mode === "line") {
-
-        dateElement = document.getElementById(
-            "line-latest-date"
-        );
-
-        tableElement = document.getElementById(
-            "line-latest-table"
-        );
-
-    } else {
-
-        dateElement = document.getElementById(
-            "latest-date"
-        );
-
-        tableElement = document.getElementById(
-            "latest-table"
-        );
-
-    }
-
-    dateElement.textContent =
-        "Latest Working Day: " + latest.date;
-
-    tableElement.innerHTML = "";
-
-    if (!latest.values || latest.values.length === 0) {
-
-        const row = document.createElement("tr");
-
-        makeCell(row, "No latest results available");
-
-        tableElement.appendChild(row);
-
-        return;
-    }
-
-    latest.values.forEach(item => {
-
-        const row = document.createElement("tr");
-
-        makeCell(row, item.parameter);
-
-        makeCell(row, formatNumber(item.value));
-
-        makeCell(row, item.date);
-
-        makeCell(row, item.sample);
-
-        tableElement.appendChild(row);
-
-    });
-
-}
-
-
-// =====================================================
-// PARAMETER CHART
-// =====================================================
-
-function showParameter(line, parameter) {
-
-    const item = dashboard[line].charts[parameter];
-
-    hideAllViews();
-
-    document.getElementById("parameter-view")
-        .classList.remove("hidden");
-
-    document.getElementById("page-title").textContent =
-        line + " - " + parameter;
-
-    document.getElementById("page-subtitle").textContent =
-        "Interactive Laboratory Analysis";
-
-    document.getElementById("chart-title").textContent =
-        parameter + " - " + line;
-
-
-    // Latest results appear above the chart
-    renderLatestResults(line, "parameter");
-
-
-    const values = item.y;
-
-    const average = values.length
-        ? values.reduce((a,b) => a+b, 0) / values.length
-        : null;
-
-    const minimum = values.length
-        ? Math.min(...values)
-        : null;
-
-    const maximum = values.length
-        ? Math.max(...values)
-        : null;
-
-
-    document.getElementById("sample-count").textContent =
-        values.length;
-
-    document.getElementById("average").textContent =
-        formatNumber(average);
-
-    document.getElementById("minimum").textContent =
-        formatNumber(minimum);
-
-    document.getElementById("maximum").textContent =
-        formatNumber(maximum);
-
-
-    // Specification limits
-    let limitText = [];
-
-    if (item.lower !== null) {
-        limitText.push("Lower Limit: " + item.lower);
-    }
-
-    if (item.upper !== null) {
-        limitText.push("Upper Limit: " + item.upper);
-    }
-
-    if (limitText.length === 0) {
-
-        limitText.push(
-            "No specification limits defined in Excel."
-        );
-
-    }
-
-    document.getElementById("limit-description")
-        .textContent = limitText.join(" | ");
-
-
-    // Main data trace
-    const traces = [
-
-        {
-            x: item.x,
-            y: item.y,
-            type: "scatter",
-            mode: "lines+markers",
-            name: parameter,
-            line: {width: 2},
-            marker: {size: 6}
-        },
-
-        {
-            x: item.out_x,
-            y: item.out_y,
-            type: "scatter",
-            mode: "markers",
-            name: "Out of Specification",
-            marker: {
-                color: "red",
-                size: 11,
-                symbol: "circle"
-            }
-        }
-
-    ];
-
-
-    let shapes = [];
-
-    let annotations = [];
-
-
-    // Lower limit line
-    if (item.lower !== null) {
-
-        shapes.push({
-
-            type: "line",
-
-            xref: "paper",
-
-            x0: 0,
-            x1: 1,
-
-            y0: item.lower,
-            y1: item.lower,
-
-            line: {
-                color: "red",
-                width: 2,
-                dash: "dash"
-            }
-
-        });
-
-        annotations.push({
-
-            xref: "paper",
-
-            x: 1,
-
-            y: item.lower,
-
-            text: "Lower Limit",
-
-            showarrow: false,
-
-            xanchor: "right"
-
-        });
-
-    }
-
-
-    // Upper limit line
-    if (item.upper !== null) {
-
-        shapes.push({
-
-            type: "line",
-
-            xref: "paper",
-
-            x0: 0,
-            x1: 1,
-
-            y0: item.upper,
-            y1: item.upper,
-
-            line: {
-                color: "red",
-                width: 2,
-                dash: "dash"
-            }
-
-        });
-
-        annotations.push({
-
-            xref: "paper",
-
-            x: 1,
-
-            y: item.upper,
-
-            text: "Upper Limit",
-
-            showarrow: false,
-
-            xanchor: "right"
-
-        });
-
-    }
-
-
-    const layout = {
-
-        title: parameter + " - " + line,
-
-        template: "plotly_white",
-
-        height: 550,
-
-        hovermode: "closest",
-
-        xaxis: {
-            title: "Date",
-            showgrid: true,
-            rangeslider: {visible: true}
-        },
-
-        yaxis: {
-            title: parameter,
-            showgrid: true
-        },
-
-        shapes: shapes,
-
-        annotations: annotations,
-
-        margin: {
-            l: 70,
-            r: 70,
-            t: 60,
-            b: 80
-        }
-
-    };
-
-
-    Plotly.react(
-        "chart",
-        traces,
-        layout,
-        {
-            responsive: true,
-            scrollZoom: true,
-            displaylogo: false,
-            modeBarButtonsToAdd: [
-                "drawline",
-                "eraseshape"
-            ]
-        }
-    );
-
-}
-
-
-// =====================================================
-// INITIAL VIEW
-// =====================================================
-
-showOverview();
-
-</script>
-
-</body>
-</html>
-"""
-
-
-html = html.replace(
-    "__DASHBOARD_DATA__",
-    dashboard_json
-)
-
-# Apply the report name and today's Jalali date to the browser tab and dashboard title.
-html = html.replace("Emulsion AI Dashboard", REPORT_TITLE)
-
-
-# =========================================================
-# 9. SAVE HTML
-# =========================================================
-
-with open(
-    OUTPUT_HTML,
-    "w",
-    encoding="utf-8"
-) as file:
-
-    file.write(html)
-
-
-# =========================================================
-# 10. EMAIL CONFIGURATION AND OUTLOOK SENDING
-# =========================================================
+const D=__DATA__, names=Object.keys(D);let current=null;
+function f(v,d=3){return v===null||v===undefined||!Number.isFinite(Number(v))?"—":Number(v).toLocaleString("en-US",{maximumFractionDigits:d})}
+function hide(){document.querySelectorAll(".view").forEach(x=>x.classList.remove("active"))}
+function clearNav(){document.querySelectorAll(".navbtn").forEach(x=>x.classList.remove("active","expanded"));document.querySelectorAll(".parambtn").forEach(x=>x.classList.remove("active"))}
+function overview(){hide();clearNav();document.getElementById("overview").classList.add("active");document.getElementById("overview-nav").classList.add("active");document.getElementById("title").textContent="Laboratory Overview";document.getElementById("subtitle").textContent="A unified view of production-line laboratory activity";current=null}
+function showLine(line,btn){let menu=document.getElementById("menu-"+line),opened=menu.classList.contains("open")&&btn.classList.contains("active");document.querySelectorAll(".submenu").forEach(x=>x.classList.remove("open"));clearNav();if(opened){overview();return}menu.classList.add("open");btn.classList.add("active","expanded");current=line;hide();document.getElementById("line").classList.add("active");document.getElementById("title").textContent=line;document.getElementById("subtitle").textContent="Production line laboratory analytics";document.getElementById("line-title").textContent=line;document.getElementById("line-date").textContent="Latest reported day · "+D[line].latest_date;renderLatest(line);renderLineCharts(line)}
+function renderLatest(line){let b=document.getElementById("latest");b.innerHTML="";let a=D[line].latest||[];document.getElementById("empty-latest").style.display=a.length?"none":"block";a.forEach(x=>{let r=b.insertRow();[x.parameter,f(x.value),x.date,x.sample||"—"].forEach((v,i)=>{let c=r.insertCell();c.textContent=v;if(i===1)c.className="value"})})}
+function renderLineCharts(line){let c=D[line].compliance;if(c.within+c.outside){Plotly.react("pie",[{type:"pie",hole:.7,labels:["Within limits","Out of specification"],values:[c.within,c.outside],marker:{colors:["#18a77e","#e45c69"]},textinfo:"percent",hovertemplate:"%{label}<br>%{value:,} results<extra></extra>"}],{height:300,margin:{l:5,r:5,t:10,b:10},showlegend:true,legend:{orientation:"h",y:-.1},annotations:[{text:"Specification<br>status",showarrow:false}],paper_bgcolor:"transparent"},{responsive:true,displaylogo:false})}else document.getElementById("pie").innerHTML='<div class="empty">No specification limits available.</div>';
+let a=(D[line].volumes||[]).slice(0,15).reverse();Plotly.react("volume",[{type:"bar",orientation:"h",x:a.map(x=>x.count),y:a.map(x=>x.parameter),marker:{color:"#397ce2"},hovertemplate:"%{y}<br>%{x:,} results<extra></extra>"}],{height:Math.max(300,a.length*26+75),margin:{l:105,r:15,t:8,b:30},xaxis:{showgrid:true,gridcolor:"#edf1f6"},yaxis:{automargin:true,tickfont:{size:10}},paper_bgcolor:"transparent",plot_bgcolor:"transparent"},{responsive:true,displaylogo:false})}
+function showParam(line,p,btn){document.querySelectorAll(".parambtn").forEach(x=>x.classList.remove("active"));btn.classList.add("active");let x=D[line].charts[p];hide();document.getElementById("parameter").classList.add("active");document.getElementById("title").textContent=line+" / "+p;document.getElementById("subtitle").textContent="Interactive historical analysis";document.getElementById("param-title").textContent=p;document.getElementById("trend-title").textContent=p+" · Historical trend";
+document.getElementById("n").textContent=f(x.count,0);document.getElementById("avg").textContent=f(x.mean);document.getElementById("min").textContent=f(x.min);document.getElementById("max").textContent=f(x.max);document.getElementById("std").textContent=f(x.std);
+let lim=[];if(x.lower!==null)lim.push("Lower limit: "+f(x.lower));if(x.upper!==null)lim.push("Upper limit: "+f(x.upper));document.getElementById("limits").textContent=lim.length?lim.join(" · "):"No specification limits defined for this parameter.";
+let traces=[{x:x.x,y:x.y,type:"scatter",mode:"lines+markers",name:p,line:{color:"#3478e5",width:2.5},marker:{size:6},hovertemplate:"Date %{x}<br>Result %{y}<extra></extra>"}];if(x.out_x.length)traces.push({x:x.out_x,y:x.out_y,type:"scatter",mode:"markers",name:"Out of specification",marker:{color:"#e45c69",size:10},hovertemplate:"%{x}<br>%{y}<extra></extra>"});
+let shapes=[];if(x.lower!==null)shapes.push({type:"line",xref:"paper",x0:0,x1:1,y0:x.lower,y1:x.lower,line:{color:"#e45c69",dash:"dash",width:2}});if(x.upper!==null)shapes.push({type:"line",xref:"paper",x0:0,x1:1,y0:x.upper,y1:x.upper,line:{color:"#e45c69",dash:"dash",width:2}});
+Plotly.react("trend",traces,{template:"plotly_white",height:500,hovermode:"x unified",shapes:shapes,margin:{l:65,r:30,t:25,b:70},xaxis:{title:"Jalali date",rangeslider:{visible:true,thickness:.08},showgrid:true,gridcolor:"#edf1f6"},yaxis:{title:p,showgrid:true,gridcolor:"#edf1f6"},legend:{orientation:"h",y:1.12},paper_bgcolor:"transparent"},{responsive:true,scrollZoom:true,displaylogo:false,modeBarButtonsToAdd:["drawline","eraseshape"]})}
+function backLine(){if(!current)return;hide();document.getElementById("line").classList.add("active");document.getElementById("title").textContent=current;document.getElementById("subtitle").textContent="Production line laboratory analytics"}
+function build(){let menus=document.getElementById("menus"),cards=document.getElementById("cards");names.forEach((line,i)=>{let wrap=document.createElement("div"),b=document.createElement("button");b.className="navbtn";b.innerHTML="▦ <span>"+line+"</span><span class='chev'>›</span>";b.onclick=()=>showLine(line,b);let m=document.createElement("div");m.className="submenu";m.id="menu-"+line;Object.keys(D[line].charts).forEach(p=>{let q=document.createElement("button");q.className="parambtn";q.textContent=p;q.title=p;q.onclick=()=>showParam(line,p,q);m.appendChild(q)});wrap.append(b,m);menus.appendChild(wrap);
+let card=document.createElement("button");card.className="card";card.innerHTML="<div class='cardtop'><div class='symbol'>"+String(i+1).padStart(2,"0")+"</div><div class='arrow'>↗</div></div><div class='linename'></div><div class='caption'>LABORATORY PRODUCTION LINE</div><div class='cardbottom'><div><div class='smalllabel'>Last laboratory date</div><div class='lastdate'></div></div><div class='count'><strong></strong><span>TOTAL RESULTS</span></div></div>";card.querySelector(".linename").textContent=line;card.querySelector(".lastdate").textContent=D[line].latest_date;card.querySelector(".count strong").textContent=Number(D[line].samples).toLocaleString("en-US");card.onclick=()=>showLine(line,b);cards.appendChild(card)})}
+build();overview();
+</script></body></html>'''
+
+page=(PAGE.replace("__TITLE__",html.escape("Chemical AI Agent Report - "+TODAY))
+      .replace("__TODAY__",html.escape(TODAY)).replace("__DATA__",data_json))
+with open(OUTPUT_HTML,"w",encoding="utf-8") as f: f.write(page)
+print("HTML dashboard created:",OUTPUT_HTML)
 
 def load_email_config():
-    """Create the editable JSON settings file if it does not exist."""
-    default_config = {
-        "email": {
-            "enabled": True,
-            "to": [],
-            "cc": [],
-            "subject_prefix": "Chemical AI Agent Report",
-            "body": "گزارش روزانه آزمایشگاه امولسیون نورد به پیوست ارسال شده است.",
-            "attach_excel": True,
-            "attach_html": True
-        }
-    }
-
+    default={"email":{"enabled":True,"to":[],"cc":[],"subject_prefix":"Chemical AI Agent Report",
+      "body":"گزارش روزانه آزمایشگاه امولسیون نورد به پیوست ارسال شده است.","attach_html":True}}
     if not os.path.exists(EMAIL_CONFIG):
-        with open(EMAIL_CONFIG, "w", encoding="utf-8") as config_file:
-            json.dump(default_config, config_file, ensure_ascii=False, indent=4)
-        print("Email config created:", EMAIL_CONFIG)
-        print("Please add recipient addresses to the To and CC fields in email_config.json.")
-        return default_config
-
+        with open(EMAIL_CONFIG,"w",encoding="utf-8") as f: json.dump(default,f,ensure_ascii=False,indent=4)
+        print("Created email_config.json; add recipients.")
+        return default
     try:
-        with open(EMAIL_CONFIG, "r", encoding="utf-8-sig") as config_file:
-            return json.load(config_file)
-    except Exception as exc:
-        print("WARNING: Could not read email_config.json:", exc)
-        return default_config
-
-
-def normalize_recipients(value):
-    """Accept either a JSON list or a semicolon-separated string."""
-    if isinstance(value, str):
-        return [item.strip() for item in value.split(";") if item.strip()]
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
+        with open(EMAIL_CONFIG,"r",encoding="utf-8-sig") as f: return json.load(f)
+    except Exception as e:
+        print("WARNING: email_config.json could not be read:",e);return default
+def recipients(v):
+    if isinstance(v,str):return [x.strip() for x in v.split(";") if x.strip()]
+    if isinstance(v,list):return [str(x).strip() for x in v if str(x).strip()]
     return []
-
-
-def send_report_with_outlook():
-    config = load_email_config().get("email", {})
-
-    if not config.get("enabled", True):
-        print("Email sending is disabled in email_config.json.")
-        return
-
-    to_recipients = normalize_recipients(config.get("to", []))
-    cc_recipients = normalize_recipients(config.get("cc", []))
-
-    if not to_recipients:
-        print("Email not sent: please enter at least one address in email_config.json -> email -> to.")
-        return
-
+def send_email():
+    cfg=load_email_config().get("email",{})
+    if not cfg.get("enabled",True):print("Email disabled.");return
+    to=recipients(cfg.get("to",[]));cc=recipients(cfg.get("cc",[]))
+    if not to:print("Email not sent: no recipient configured.");return
+    if not cfg.get("attach_html",True):print("Email not sent: attach_html is disabled.");return
     try:
         import win32com.client
-
-        outlook = win32com.client.Dispatch("Outlook.Application")
-        message = outlook.CreateItem(0)
-
-        message.To = "; ".join(to_recipients)
-        message.CC = "; ".join(cc_recipients)
-        message.Subject = "{} - {}".format(
-            config.get("subject_prefix", "Chemical AI Agent Report"),
-            TODAY_JALALI
-        )
-        body_text = config.get(
-            "body",
-            "گزارش روزانه آزمایشگاه امولسیون نورد به پیوست ارسال شده است."
-        )
-
-        # قالب HTML راست‌چین
-        message.HTMLBody = (
-            "<div dir='rtl' style='text-align:right; "
-            "font-family:Tahoma; font-size:11pt; line-height:1.6;'>"
-            + body_text.replace("\n", "<br>")
-            + "</div>"
-        )
-        if config.get("attach_html", True) and os.path.exists(OUTPUT_HTML):
-            message.Attachments.Add(OUTPUT_HTML)
-
-        message.Send()
-        print("Email sent successfully through Outlook.")
-        print("To:", "; ".join(to_recipients))
-        print("CC:", "; ".join(cc_recipients))
-
-    except ImportError:
-        print("ERROR: pywin32 is not installed. Run: python -m pip install pywin32")
-    except Exception as exc:
-        print("ERROR: Outlook email could not be sent:", exc)
-        print("Check that classic Outlook is installed, configured, and available for this Windows user.")
-
-
-# Send the generated reports after both files have been saved.
-send_report_with_outlook()
-
-
-# =========================================================
-# 11. FINISH
-# =========================================================
-
-print("\n==========================================")
-print("EMULSION AI ANALYSIS COMPLETED")
-print("==========================================")
-
-print("Analyzed sheets:")
-
-for sheet in SHEETS:
-    print("-", sheet)
-
-print("\nExcel:", OUTPUT_EXCEL)
-print("HTML:", OUTPUT_HTML)
-
-print("\nSpecification limits read from Excel.")
-print("Three-sigma limits are NOT used.")
-
-print("\nLatest reported results extracted.")
-
-print("\nOnly two output files were created.")
-
-print("==========================================")
+        app=win32com.client.Dispatch("Outlook.Application");msg=app.CreateItem(0)
+        msg.To="; ".join(to);msg.CC="; ".join(cc)
+        msg.Subject="{} - {}".format(cfg.get("subject_prefix","Chemical AI Agent Report"),TODAY)
+        body=html.escape(str(cfg.get("body","گزارش روزانه آزمایشگاه امولسیون نورد به پیوست ارسال شده است."))).replace("\n","<br>")
+        msg.HTMLBody="<div dir='rtl' style='text-align:right;font-family:Tahoma;line-height:1.8'>"+body+"</div>"
+        msg.Attachments.Add(OUTPUT_HTML)
+        msg.Send();print("Email sent successfully.")
+    except ImportError:print("ERROR: pywin32 is not installed.")
+    except Exception as e:print("ERROR: Outlook email could not be sent:",e)
+send_email()
+print("Completed. HTML:",OUTPUT_HTML)
+print("Excel report generation is intentionally disabled.")
