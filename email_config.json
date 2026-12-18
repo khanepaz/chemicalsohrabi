@@ -1,0 +1,11 @@
+{
+    "email": {
+        "enabled": true,
+        "to": ["n.sohrabi@haftalmas.net"],
+        "cc": [],
+        "subject_prefix": "Chemical AI Agent Report",
+        "body": "‏با سلام و احترام\n\n‏به پیوست گزارش مربوط به محلول های خطوط تولید برای اطلاع ارسال شد\n\n‏این ایمیل به صورت خودکار ارسال شده است\n\n‏با تشکر- سهرابی",
+        "attach_excel": true,
+        "attach_html": true
+    }
+}
